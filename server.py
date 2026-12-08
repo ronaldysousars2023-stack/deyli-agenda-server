@@ -1,0 +1,392 @@
+"""Deyli Nails - servidor de agendamentos (stdlib only).
+
+Backend da agenda publica da Deyli Nails. A pagina estatica (link
+publico) chama este servidor para criar e listar agendamentos; sem
+ele, nenhum agendamento e confirmado.
+
+NAO ha segredo neste servidor: nao ha token, chave Pix ou senha aqui.
+A chave Pix (124.947.653-40) e exibida apenas pela pagina, nunca passa
+por este servidor. Este servidor guarda somente os agendamentos
+(servico, data, horario, nome e WhatsApp da cliente, status).
+
+Endpoints:
+    GET  /                          -> pagina de status (HTML)
+    GET  /health                   -> {"status": "ok"}
+    GET  /api/slots?date=YYYY-MM-DD
+                                    -> {"date": ..., "slots": [{"time": "09:00",
+                                       "available": true}, ...]} (seg-sab,
+                                       de hora em hora, 09:00-18:00)
+    POST /api/bookings             -> cria um agendamento
+           body: {"service": "<nome exato do servico>",
+                  "date": "YYYY-MM-DD", "time": "HH:MM",
+                  "client_name": "<nome>", "client_phone": "<whatsapp>"}
+           resposta 201: booking completo (id, service, price, deposit,
+           date, time, client_name, client_phone, status "pendente")
+           erros 400: servico/data/horario invalidos, domingo, passado,
+           ou horario ja ocupado (409).
+    GET  /api/bookings?date=YYYY-MM-DD
+                                    -> {"date": ..., "bookings": [...]}
+           sem date: lista todos os agendamentos.
+    POST /api/bookings/<id>/confirm   -> status "confirmado"
+    POST /api/bookings/<id>/complete  -> status "concluido"
+    POST /api/bookings/<id>/cancel    -> status "cancelado"
+    DELETE /api/bookings/<id>         -> apaga o agendamento
+
+Armazenamento: arquivo JSON (bookings.json) ao lado deste arquivo.
+ATENCAO: no plano gratuito do Render o disco e efemero — os
+agendamentos podem ser perdidos num redeploy ou reinicio do servico.
+Para producao de verdade, trocar por um banco persistente.
+
+Run: python3 server.py   (port 8080 by default, override with PORT)
+"""
+import json
+import os
+import re
+import sys
+import threading
+import uuid
+from datetime import date as date_cls
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo("America/Fortaleza")
+except Exception:
+    LOCAL_TZ = None
+
+PORT = int(os.environ.get("PORT", "8080"))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.path.join(BASE_DIR, "bookings.json")
+
+# Catalogo real da Deyli Nails (precos confirmados pela Ronaldy).
+SERVICES = {
+    "manicure pé e mão": 40.00,
+    "pé ou mão": 25.00,
+    "molde f1": 120.00,
+    "alongamento": 80.00,
+    "spa": 60.00,
+}
+
+# Horarios: seg-sab, de hora em hora, 09:00-18:00 (inicio do atendimento).
+SLOT_HOURS = list(range(9, 19))  # 09:00 ... 18:00
+OPEN_WEEKDAYS = {0, 1, 2, 3, 4, 5}  # seg=0 ... sab=5; domingo fechado
+
+ALLOWED_ORIGINS = ["*"]
+
+ROOT_HTML = """<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deyli Nails - Servidor de agendamentos online</title>
+<style>body{margin:0;background:#f6efe6;color:#2b2118;font-family:Georgia,serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}.card{max-width:520px;text-align:center}h1{font-size:26px;margin:0 0 8px}.ok{display:inline-block;background:#1e7a4c;color:#fff;border-radius:999px;padding:6px 14px;font-size:14px;margin-bottom:16px;font-family:Arial,sans-serif}p{color:#6b5a48;line-height:1.6;font-size:16px}code{background:#efe4d2;border:1px solid #d8c6ac;border-radius:6px;padding:2px 8px;font-size:14px}a{color:#8a2f3c}</style>
+</head><body><div class="card">
+<span class="ok">&#9679; online</span>
+<h1>DEYLI NAILS &mdash; Servidor de agendamentos</h1>
+<p>Este servidor est&aacute; no ar e pronto para receber os agendamentos
+da Deyli Nails.</p>
+<p>Este endere&ccedil;o <strong>n&atilde;o &eacute; o site</strong> &mdash;
+&eacute; s&oacute; o servidor da agenda.</p>
+<p>Status: <code><a href="/health">/health</a></code></p>
+</div></body></html>"""
+
+DATA_LOCK = threading.Lock()
+
+
+def _today():
+    if LOCAL_TZ is not None:
+        return datetime.now(LOCAL_TZ).date()
+    return datetime.utcnow().date()
+
+
+def _load():
+    if not os.path.exists(DATA_FILE):
+        return []
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (ValueError, OSError):
+        return []
+
+
+def _save(bookings):
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(bookings, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DATA_FILE)
+
+
+def _parse_date(value):
+    try:
+        return date_cls.fromisoformat(str(value).strip())
+    except ValueError:
+        return None
+
+
+def _valid_time(value):
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", str(value or "").strip())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if minute != 0 or hour not in SLOT_HOURS:
+        return None
+    return "%02d:00" % hour
+
+
+def _slots_for(day):
+    """Lista de horarios com disponibilidade para um dia."""
+    with DATA_LOCK:
+        bookings = _load()
+    taken = {
+        b["time"]
+        for b in bookings
+        if b.get("date") == day.isoformat() and b.get("status") != "cancelado"
+    }
+    today = _today()
+    now_hhmm = None
+    if day == today:
+        now = datetime.now(LOCAL_TZ) if LOCAL_TZ is not None else datetime.utcnow()
+        now_hhmm = "%02d:%02d" % (now.hour, now.minute)
+    slots = []
+    for hour in SLOT_HOURS:
+        t = "%02d:00" % hour
+        available = True
+        if day.weekday() not in OPEN_WEEKDAYS:
+            available = False
+        elif day < today:
+            available = False
+        elif now_hhmm is not None and t <= now_hhmm:
+            available = False
+        elif t in taken:
+            available = False
+        slots.append({"time": t, "available": available})
+    return slots
+
+
+def _public_booking(b):
+    return {
+        "id": b["id"],
+        "service": b["service"],
+        "price": b["price"],
+        "deposit": b["deposit"],
+        "date": b["date"],
+        "time": b["time"],
+        "client_name": b["client_name"],
+        "client_phone": b["client_phone"],
+        "status": b["status"],
+        "created_at": b.get("created_at"),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        # Nunca registrar corpos de requisicao; so metodo + caminho.
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        allowed = "*" if "*" in ALLOWED_ORIGINS else (
+            origin if origin in ALLOWED_ORIGINS else ""
+        )
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self._cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, code, html):
+        body = html.encode()
+        self.send_response(code)
+        self._cors_headers()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            return json.loads(raw.decode() or "{}")
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        if path in ("/", ""):
+            self._send_html(200, ROOT_HTML)
+            return
+        if path == "/health":
+            self._send_json(200, {"status": "ok"})
+            return
+        if path == "/api/slots":
+            day = _parse_date((query.get("date") or [""])[0])
+            if day is None:
+                self._send_json(400, {"error": "informe date=AAAA-MM-DD"})
+                return
+            self._send_json(200, {
+                "date": day.isoformat(),
+                "open": day.weekday() in OPEN_WEEKDAYS and day >= _today(),
+                "slots": _slots_for(day),
+            })
+            return
+        if path == "/api/bookings":
+            wanted = (query.get("date") or [None])[0]
+            with DATA_LOCK:
+                bookings = _load()
+            if wanted:
+                if _parse_date(wanted) is None:
+                    self._send_json(400, {"error": "date invalida, use AAAA-MM-DD"})
+                    return
+                bookings = [b for b in bookings if b.get("date") == wanted]
+            bookings.sort(key=lambda b: (b.get("date", ""), b.get("time", "")))
+            self._send_json(200, {
+                "date": wanted,
+                "bookings": [_public_booking(b) for b in bookings],
+            })
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/api/bookings":
+            body = self._read_json()
+            if body is None:
+                self._send_json(400, {"error": "JSON invalido"})
+                return
+            service = str(body.get("service", "")).strip().lower()
+            if service not in SERVICES:
+                self._send_json(400, {
+                    "error": "servico invalido",
+                    "services": sorted(SERVICES),
+                })
+                return
+            day = _parse_date(body.get("date"))
+            if day is None:
+                self._send_json(400, {"error": "date invalida, use AAAA-MM-DD"})
+                return
+            if day.weekday() not in OPEN_WEEKDAYS:
+                self._send_json(400, {"error": "domingo o estudio esta fechado"})
+                return
+            if day < _today():
+                self._send_json(400, {"error": "nao e possivel agendar no passado"})
+                return
+            slot = _valid_time(body.get("time"))
+            if slot is None:
+                self._send_json(400, {
+                    "error": "horario invalido; horarios de hora em hora, 09:00-18:00",
+                })
+                return
+            if day == _today():
+                now = datetime.now(LOCAL_TZ) if LOCAL_TZ is not None else datetime.utcnow()
+                if slot <= "%02d:%02d" % (now.hour, now.minute):
+                    self._send_json(400, {"error": "horario ja passou hoje"})
+                    return
+            name = str(body.get("client_name", "")).strip()
+            if len(name) < 2:
+                self._send_json(400, {"error": "informe o nome da cliente"})
+                return
+            phone = re.sub(r"\D", "", str(body.get("client_phone", "")))
+            if len(phone) < 10 or len(phone) > 13:
+                self._send_json(400, {
+                    "error": "informe o WhatsApp da cliente com DDD",
+                })
+                return
+            with DATA_LOCK:
+                bookings = _load()
+                clash = any(
+                    b.get("date") == day.isoformat()
+                    and b.get("time") == slot
+                    and b.get("status") != "cancelado"
+                    for b in bookings
+                )
+                if clash:
+                    self._send_json(409, {"error": "horario ja ocupado"})
+                    return
+                price = SERVICES[service]
+                booking = {
+                    "id": uuid.uuid4().hex[:12],
+                    "service": service,
+                    "price": price,
+                    "deposit": round(price * 0.5, 2),
+                    "date": day.isoformat(),
+                    "time": slot,
+                    "client_name": name,
+                    "client_phone": phone,
+                    "status": "pendente",
+                    "created_at": datetime.now(LOCAL_TZ).isoformat()
+                    if LOCAL_TZ is not None else datetime.utcnow().isoformat(),
+                }
+                bookings.append(booking)
+                _save(bookings)
+            # Log so id + status. Nunca registrar telefone, Pix ou payload.
+            sys.stderr.write("booking created id=%s status=pendente\n" % booking["id"])
+            self._send_json(201, _public_booking(booking))
+            return
+
+        m = re.fullmatch(r"/api/bookings/([0-9a-f]+)/(confirm|complete|cancel)", path)
+        if m:
+            booking_id, action = m.group(1), m.group(2)
+            new_status = {
+                "confirm": "confirmado",
+                "complete": "concluido",
+                "cancel": "cancelado",
+            }[action]
+            with DATA_LOCK:
+                bookings = _load()
+                target = next((b for b in bookings if b.get("id") == booking_id), None)
+                if target is None:
+                    self._send_json(404, {"error": "agendamento nao encontrado"})
+                    return
+                target["status"] = new_status
+                _save(bookings)
+            sys.stderr.write("booking %s id=%s status=%s\n"
+                             % (action, booking_id, new_status))
+            self._send_json(200, _public_booking(target))
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        m = re.fullmatch(r"/api/bookings/([0-9a-f]+)", parsed.path)
+        if not m:
+            self._send_json(404, {"error": "not found"})
+            return
+        booking_id = m.group(1)
+        with DATA_LOCK:
+            bookings = _load()
+            kept = [b for b in bookings if b.get("id") != booking_id]
+            if len(kept) == len(bookings):
+                self._send_json(404, {"error": "agendamento nao encontrado"})
+                return
+            _save(kept)
+        sys.stderr.write("booking deleted id=%s\n" % booking_id)
+        self._send_json(200, {"deleted": booking_id})
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("Deyli Nails agenda server on port %d" % PORT, flush=True)
+    server.serve_forever()
