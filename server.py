@@ -306,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
                 if slot <= "%02d:%02d" % (now.hour, now.minute):
                     self._send_json(400, {"error": "horario ja passou hoje"})
                     return
-        name = str(body.get("client_name") or body.get("name") or "").strip()
+                name = str(body.get("client_name") or body.get("name") or "").strip()
             if len(name) < 2:
                 self._send_json(400, {"error": "informe o nome da cliente"})
                 return
