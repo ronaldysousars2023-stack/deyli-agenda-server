@@ -310,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(name) < 2:
                 self._send_json(400, {"error": "informe o nome da cliente"})
                 return
-        phone = re.sub(r"\D", "", str(body.get("client_phone") or body.get("phone") or body.get("whatsapp") or ""))
+                phone = re.sub(r"\D", "", str(body.get("client_phone") or body.get("phone") or body.get("whatsapp") or ""))
             if len(phone) < 10 or len(phone) > 13:
                 self._send_json(400, {
                     "error": "informe o WhatsApp da cliente com DDD",
