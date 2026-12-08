@@ -304,11 +304,11 @@ class Handler(BaseHTTPRequestHandler):
                 if slot <= "%02d:%02d" % (now.hour, now.minute):
                     self._send_json(400, {"error": "horario ja passou hoje"})
                     return
-            name = str(body.get("client_name", "")).strip()
+        name = str(body.get("client_name") or body.get("name") or "").strip()
             if len(name) < 2:
                 self._send_json(400, {"error": "informe o nome da cliente"})
                 return
-            phone = re.sub(r"\D", "", str(body.get("client_phone", "")))
+        phone = re.sub(r"\D", "", str(body.get("client_phone") or body.get("phone") or ""))
             if len(phone) < 10 or len(phone) > 13:
                 self._send_json(400, {
                     "error": "informe o WhatsApp da cliente com DDD",
