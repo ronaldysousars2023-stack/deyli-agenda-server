@@ -7,20 +7,32 @@ ele, nenhum agendamento e confirmado.
 NAO ha segredo neste servidor: nao ha token, chave Pix ou senha aqui.
 A chave Pix (124.947.653-40) e exibida apenas pela pagina, nunca passa
 por este servidor. Este servidor guarda somente os agendamentos
-(servico, data, horario, nome e WhatsApp da cliente, status).
+(servicos, data, horario, nome e WhatsApp da cliente, status).
+
+Cada servico dura 60 minutos. Um agendamento pode ter VARIOS
+servicos: preco e duracao somam, o sinal e sempre 50% do total, e o
+horario fica bloqueado pela duracao somada (ex.: manicure pe e mao +
+SPA = R$ 100,00, sinal R$ 50,00, 120 min).
 
 Endpoints:
     GET  /                          -> pagina de status (HTML)
     GET  /health                   -> {"status": "ok"}
-    GET  /api/slots?date=YYYY-MM-DD
+    GET  /api/slots?date=YYYY-MM-DD&services=nome1,nome2
                                     -> {"date": ..., "slots": [{"time": "09:00",
                                        "available": true}, ...]} (seg-sab,
-                                       de hora em hora, 09:00-18:00)
+                                       de hora em hora, 09:00-18:00). Um
+                                       horario so aparece livre se o
+                                       atendimento inteiro (duracao somada
+                                       dos servicos) couber ate as 18:00 e
+                                       nao bater com outro agendamento.
+                                       Sem services, assume 60 min.
     POST /api/bookings             -> cria um agendamento
-           body: {"service": "<nome exato do servico>",
+           body: {"services": ["<nome exato>", ...],
                   "date": "YYYY-MM-DD", "time": "HH:MM",
                   "client_name": "<nome>", "client_phone": "<whatsapp>"}
-           resposta 201: booking completo (id, service, price, deposit,
+           (aceita tambem o formato antigo {"service": "<nome>"}).
+           resposta 201: booking completo (id, services, service com o
+           nome combinado, price total, deposit 50%, duration_minutes,
            date, time, client_name, client_phone, status "pendente")
            erros 400: servico/data/horario invalidos, domingo, passado,
            ou horario ja ocupado (409).
@@ -67,6 +79,20 @@ SERVICES = {
     "molde f1": 120.00,
     "alongamento": 80.00,
     "spa": 60.00,
+}
+
+# Cada servico dura 60 minutos (mesmo padrao da agenda dentro do app,
+# onde a duracao por servico tambem e 60 min). A duracao de um
+# agendamento com varios servicos e a soma: 2 servicos = 120 min.
+DURATION_MINUTES_PER_SERVICE = 60
+
+# Nomes de exibicao (as chaves de SERVICES sao minusculas).
+DISPLAY_NAMES = {
+    "manicure pé e mão": "Manicure pé e mão",
+    "pé ou mão": "Pé ou mão",
+    "molde f1": "Molde F1",
+    "alongamento": "Alongamento",
+    "spa": "SPA",
 }
 
 # Horarios: seg-sab, de hora em hora, 09:00-18:00 (inicio do atendimento).
@@ -134,15 +160,37 @@ def _valid_time(value):
     return "%02d:00" % hour
 
 
-def _slots_for(day):
-    """Lista de horarios com disponibilidade para um dia."""
+def _booking_window(b):
+    """Janela ocupada por um agendamento: (hora_inicio, hora_fim).
+
+    Agendamentos antigos (antes do multi-servico) nao tem
+    duration_minutes: valem 60 min.
+    """
+    start = b.get("time", "09:00")
+    try:
+        start_hour = int(str(start).split(":")[0])
+    except (ValueError, IndexError):
+        start_hour = 9
+    duration = b.get("duration_minutes")
+    if not isinstance(duration, (int, float)) or duration <= 0:
+        duration = DURATION_MINUTES_PER_SERVICE
+    return start_hour, start_hour + duration / 60.0
+
+
+def _slots_for(day, duration_minutes=DURATION_MINUTES_PER_SERVICE):
+    """Lista de horarios com disponibilidade para um dia.
+
+    Um horario so esta livre se o atendimento inteiro (duracao
+    somada) couber ate o fechamento (18:00) e nao sobrepor a janela
+    de nenhum agendamento ativo naquele dia.
+    """
     with DATA_LOCK:
         bookings = _load()
-    taken = {
-        b["time"]
+    windows = [
+        _booking_window(b)
         for b in bookings
         if b.get("date") == day.isoformat() and b.get("status") != "cancelado"
-    }
+    ]
     today = _today()
     now_hhmm = None
     if day == today:
@@ -158,24 +206,64 @@ def _slots_for(day):
             available = False
         elif now_hhmm is not None and t <= now_hhmm:
             available = False
-        elif t in taken:
+        elif hour + duration_minutes / 60.0 > SLOT_HOURS[-1] + 1:
+            # O atendimento passaria do fechamento (18:00).
             available = False
+        else:
+            end = hour + duration_minutes / 60.0
+            for w_start, w_end in windows:
+                if hour < w_end and w_start < end:
+                    available = False
+                    break
         slots.append({"time": t, "available": available})
     return slots
 
 
+def _parse_services(body, query=None):
+    """Normaliza a lista de servicos do corpo (POST) ou da query (GET).
+
+    Aceita {"services": ["a", "b"]} e o formato antigo
+    {"service": "a"} / ?service=a. Retorna (lista_de_chaves, erro).
+    """
+    raw = None
+    if body is not None:
+        raw = body.get("services")
+        if raw is None and body.get("service"):
+            raw = [body.get("service")]
+    if raw is None and query is not None:
+        raw = query.get("services") or query.get("service")
+        if isinstance(raw, list):
+            raw = ",".join(raw)
+        if isinstance(raw, str):
+            raw = [s for s in raw.split(",")]
+    if not isinstance(raw, list) or not raw:
+        return None, "informe ao menos um servico"
+    keys = []
+    for item in raw:
+        key = str(item or "").strip().lower()
+        if key not in SERVICES:
+            return None, "servico invalido: %s" % (item,)
+        if key not in keys:
+            keys.append(key)
+    return keys, None
+
+
 def _public_booking(b):
+    services = b.get("services")
+    if not services:
+        services = [b.get("service")] if b.get("service") else []
     return {
         "id": b["id"],
+        "services": services,
         "service": b["service"],
         "price": b["price"],
         "deposit": b["deposit"],
+        "duration_minutes": b.get("duration_minutes",
+                                   DURATION_MINUTES_PER_SERVICE),
         "date": b["date"],
         "time": b["time"],
         "client_name": b["client_name"],
         "client_phone": b["client_phone"],
-                "name": b["client_name"],
-                "phone": b["client_phone"],
         "status": b["status"],
         "created_at": b.get("created_at"),
     }
@@ -247,10 +335,18 @@ class Handler(BaseHTTPRequestHandler):
             if day is None:
                 self._send_json(400, {"error": "informe date=AAAA-MM-DD"})
                 return
+            service_keys, err = _parse_services(None, query)
+            if err is not None and (query.get("services") or query.get("service")):
+                self._send_json(400, {"error": err})
+                return
+            duration = (len(service_keys) * DURATION_MINUTES_PER_SERVICE
+                        if service_keys else DURATION_MINUTES_PER_SERVICE)
             self._send_json(200, {
                 "date": day.isoformat(),
+                "services": service_keys or [],
+                "duration_minutes": duration,
                 "open": day.weekday() in OPEN_WEEKDAYS and day >= _today(),
-                "slots": _slots_for(day),
+                "slots": _slots_for(day, duration),
             })
             return
         if path == "/api/bookings":
@@ -278,13 +374,16 @@ class Handler(BaseHTTPRequestHandler):
             if body is None:
                 self._send_json(400, {"error": "JSON invalido"})
                 return
-            service = str(body.get("service", "")).strip().lower()
-            if service not in SERVICES:
+            service_keys, err = _parse_services(body)
+            if err is not None:
                 self._send_json(400, {
-                    "error": "servico invalido",
+                    "error": err,
                     "services": sorted(SERVICES),
                 })
                 return
+            price = round(sum(SERVICES[k] for k in service_keys), 2)
+            duration = len(service_keys) * DURATION_MINUTES_PER_SERVICE
+            combined = " + ".join(DISPLAY_NAMES[k] for k in service_keys)
             day = _parse_date(body.get("date"))
             if day is None:
                 self._send_json(400, {"error": "date invalida, use AAAA-MM-DD"})
@@ -306,11 +405,17 @@ class Handler(BaseHTTPRequestHandler):
                 if slot <= "%02d:%02d" % (now.hour, now.minute):
                     self._send_json(400, {"error": "horario ja passou hoje"})
                     return
-                name = str(body.get("client_name") or body.get("name") or "").strip()
+            slot_hour = int(slot.split(":")[0])
+            if slot_hour + duration / 60.0 > SLOT_HOURS[-1] + 1:
+                self._send_json(400, {
+                    "error": "o atendimento nao cabe antes do fechamento (18:00)",
+                })
+                return
+            name = str(body.get("client_name", "")).strip()
             if len(name) < 2:
                 self._send_json(400, {"error": "informe o nome da cliente"})
                 return
-                phone = re.sub(r"\D", "", str(body.get("client_phone") or body.get("phone") or body.get("whatsapp") or ""))
+            phone = re.sub(r"\D", "", str(body.get("client_phone", "")))
             if len(phone) < 10 or len(phone) > 13:
                 self._send_json(400, {
                     "error": "informe o WhatsApp da cliente com DDD",
@@ -318,21 +423,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with DATA_LOCK:
                 bookings = _load()
+                new_end = slot_hour + duration / 60.0
                 clash = any(
                     b.get("date") == day.isoformat()
-                    and b.get("time") == slot
                     and b.get("status") != "cancelado"
+                    and slot_hour < _booking_window(b)[1]
+                    and _booking_window(b)[0] < new_end
                     for b in bookings
                 )
                 if clash:
                     self._send_json(409, {"error": "horario ja ocupado"})
                     return
-                price = SERVICES[service]
                 booking = {
                     "id": uuid.uuid4().hex[:12],
-                    "service": service,
+                    "services": service_keys,
+                    "service": combined,
                     "price": price,
                     "deposit": round(price * 0.5, 2),
+                    "duration_minutes": duration,
                     "date": day.isoformat(),
                     "time": slot,
                     "client_name": name,
