@@ -4,10 +4,15 @@ Backend da agenda publica da Deyli Nails. A pagina estatica (link
 publico) chama este servidor para criar e listar agendamentos; sem
 ele, nenhum agendamento e confirmado.
 
-NAO ha segredo neste servidor: nao ha token, chave Pix ou senha aqui.
-A chave Pix (124.947.653-40) e exibida apenas pela pagina, nunca passa
-por este servidor. Este servidor guarda somente os agendamentos
-(servicos, data, horario, nome e WhatsApp da cliente, status).
+A senha da dona (PIN) NAO esta neste arquivo: ela vem SOMENTE da
+variavel de ambiente OWNER_PASSWORD (segredo no Render). Os
+endpoints da dona (listar, confirmar, concluir, cancelar e apagar
+agendamentos) exigem o header X-Owner-Password igual a essa senha;
+sem ela configurada, ninguem entra (falhe fechado). A senha nunca
+e registrada em log. A chave Pix (124.947.653-40) e exibida apenas
+pela pagina, nunca passa por este servidor. Este servidor guarda
+somente os agendamentos (servicos, data, horario, nome e WhatsApp
+da cliente, status).
 
 Cada servico dura 60 minutos. Um agendamento pode ter VARIOS
 servicos: preco e duracao somam, o sinal e sempre 50% do total, e o
@@ -36,13 +41,13 @@ Endpoints:
            date, time, client_name, client_phone, status "pendente")
            erros 400: servico/data/horario invalidos, domingo, passado,
            ou horario ja ocupado (409).
-    GET  /api/bookings?date=YYYY-MM-DD
+    GET  /api/bookings?date=YYYY-MM-DD   (exige senha da dona)
                                     -> {"date": ..., "bookings": [...]}
            sem date: lista todos os agendamentos.
-    POST /api/bookings/<id>/confirm   -> status "confirmado"
-    POST /api/bookings/<id>/complete  -> status "concluido"
-    POST /api/bookings/<id>/cancel    -> status "cancelado"
-    DELETE /api/bookings/<id>         -> apaga o agendamento
+    POST /api/bookings/<id>/confirm   -> status "confirmado" (senha)
+    POST /api/bookings/<id>/complete  -> status "concluido" (senha)
+    POST /api/bookings/<id>/cancel    -> status "cancelado" (senha)
+    DELETE /api/bookings/<id>         -> apaga o agendamento (senha)
 
 Armazenamento: arquivo JSON (bookings.json) ao lado deste arquivo.
 ATENCAO: no plano gratuito do Render o disco e efemero — os
@@ -51,6 +56,7 @@ Para producao de verdade, trocar por um banco persistente.
 
 Run: python3 server.py   (port 8080 by default, override with PORT)
 """
+import hmac
 import json
 import os
 import re
@@ -71,6 +77,12 @@ except Exception:
 PORT = int(os.environ.get("PORT", "8080"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "bookings.json")
+
+# Senha da dona (PIN) — SOMENTE via variavel de ambiente OWNER_PASSWORD
+# (segredo no Render). Nunca coloque a senha neste arquivo, no GitHub,
+# na pagina ou nos logs. Sem ela configurada, os endpoints da dona
+# negam tudo (falhe fechado).
+OWNER_PASSWORD = os.environ.get("OWNER_PASSWORD", "")
 
 # Catalogo real da Deyli Nails (precos confirmados pela Ronaldy).
 SERVICES = {
@@ -282,7 +294,8 @@ class Handler(BaseHTTPRequestHandler):
         if allowed:
             self.send_header("Access-Control-Allow-Origin", allowed)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, X-Owner-Password")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 
     def _send_json(self, code, payload):
@@ -313,6 +326,26 @@ class Handler(BaseHTTPRequestHandler):
             return json.loads(raw.decode() or "{}")
         except (ValueError, UnicodeDecodeError):
             return None
+
+    def _owner_authorized(self):
+        """True somente se o header X-Owner-Password conferir com a
+        variavel de ambiente OWNER_PASSWORD. Falha fechado: sem a
+        variavel configurada, ninguem entra. A senha nunca e
+        registrada em log."""
+        expected = OWNER_PASSWORD
+        if not expected:
+            return False
+        provided = self.headers.get("X-Owner-Password", "") or ""
+        return hmac.compare_digest(provided, expected)
+
+    def _require_owner(self):
+        """Nega o acesso quando a senha da dona nao confere.
+        Retorna True se autorizado (e o chamador segue), False se
+        ja respondeu 401."""
+        if self._owner_authorized():
+            return True
+        self._send_json(401, {"error": "senha da dona necessaria"})
+        return False
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -350,6 +383,8 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if path == "/api/bookings":
+            if not self._require_owner():
+                return
             wanted = (query.get("date") or [None])[0]
             with DATA_LOCK:
                 bookings = _load()
@@ -458,6 +493,8 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.fullmatch(r"/api/bookings/([0-9a-f]+)/(confirm|complete|cancel)", path)
         if m:
+            if not self._require_owner():
+                return
             booking_id, action = m.group(1), m.group(2)
             new_status = {
                 "confirm": "confirmado",
@@ -483,6 +520,8 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/bookings/([0-9a-f]+)", parsed.path)
         if not m:
             self._send_json(404, {"error": "not found"})
+            return
+        if not self._require_owner():
             return
         booking_id = m.group(1)
         with DATA_LOCK:
